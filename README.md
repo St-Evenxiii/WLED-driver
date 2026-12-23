@@ -23,3 +23,7 @@ Because the schematic was generated programmatically (using SKiDL) rather than m
 3. If KiCad 9 prompts you to convert the file format, click **Yes** to upgrade the `.kicad_pcb` file to version 9.
 4. **To view the schematic:** You can import the netlist (`wled_driver.net`) into a new KiCad Schematic if you desire a visual representation, or simply work from the PCB Editor which already contains all the correct net and component mappings.
 5. Manually route the copper traces between components as you see fit. Ensure you use adequately thick traces for the `+5V` and `GND` lines, as a 16x16 LED matrix can draw up to 15 Amps.
+
+
+## Also in this repository
+- **[Desk buddy](desk-buddy/README.md)**: a separate project that turns a Cheap Yellow Display into an animated desk companion.
