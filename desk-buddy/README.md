@@ -20,6 +20,9 @@ That's all. Then:
 To send a note, open the address shown on the clock page from a phone on the same Wi-Fi.
 Name, city, bedtime and sound are under **Settings** there. New Wi-Fi? Swipe to the clock and tap it.
 
+**Keep it as an app:** on that page, use the browser's *Add to Home Screen*. Opening it as
+`http://buddy.local` first is best, because the number address can change. It works at home, on the same Wi-Fi.
+
 ## Loading the software
 
 **Easiest:** plug the board into a computer, open Espressif's [web flasher](https://espressif.github.io/esptool-js/)
@@ -27,6 +30,11 @@ in Chrome or Edge, connect at 460800, and program `ready-to-load/desk-buddy.bin`
 If it won't connect, hold the board's BOOT button while connecting.
 
 **To change things:** open this folder in VS Code with PlatformIO, edit `src/config.h`, and press Upload.
+
+**Later updates need no computer:** save `ready-to-load/desk-buddy-update.bin` on your phone. In the app choose
+**Settings > Change Wi-Fi or update**, scan the code on the buddy, then open **Update the software** and pick the file.
+Settings are kept.
+If the pop-up page can't pick files, open `http://192.168.4.1` in the phone's normal browser.
 
 Test it before closing the case. If the picture is upside down, set `SCREEN_ROTATION` to 3 in `src/config.h`.
 

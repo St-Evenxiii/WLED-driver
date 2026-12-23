@@ -5,11 +5,13 @@
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <time.h>
 #include "buddy.h"
 #include "config.h"
+#include "icon.h"
 
 namespace net {
 
@@ -113,13 +115,16 @@ static int minutesOf(const String& s, int other) {
 
 // --- phone page ---
 static const char HEAD[] PROGMEM = R"(<!DOCTYPE html><html lang=en><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>Desk buddy</title><style>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Desk buddy</title>
+<link rel=icon href=/icon.png><link rel=apple-touch-icon href=/icon.png><link rel=manifest href=/app.json>
+<meta name=apple-mobile-web-app-title content="Desk buddy"><meta name=theme-color content="#fff3dc"><style>
 body{margin:0;background:#fff3dc;color:#10262f;font:18px/1.5 system-ui,sans-serif}
 main{max-width:460px;margin:auto;padding:24px 20px 48px}h1{margin:0 0 4px;font-size:30px}
 label{display:block;margin:18px 0 4px;font-weight:600}.c{font-weight:400}
 input,select,textarea,button{box-sizing:border-box;width:100%;font:inherit;padding:12px;border:2px solid #10262f;border-radius:12px;background:#fff;color:#10262f}
 input[type=checkbox]{width:22px;height:22px;vertical-align:-5px;margin-right:8px}
 button{margin-top:18px;background:#10262f;color:#fff;font-weight:700}
+.q{background:none;color:#10262f}
 .r{display:flex;gap:12px}.r>*{flex:1}details{margin-top:32px}summary{font-weight:600;padding:8px 0}
 </style><main>)";
 
@@ -161,6 +166,9 @@ static void pageHome() {
   if (setupMode) {
     p += F("<h1>Hello!</h1>Pick your Wi-Fi and I'll do the rest.");
     settingsForm(p);
+    p += F("<details><summary>Update the software</summary><form method=post action=/update enctype=multipart/form-data>"
+           "<label for=u>Choose the file desk-buddy-update.bin</label><input id=u name=file type=file required>"
+           "<button>Update</button></form></details>");
   } else {
     if (web.hasArg("sent")) p += F("<p><b>Sent!</b></p>");
     p += "<h1>Send " + esc(cfg.owner) + " a note</h1><form method=post action=/note>"
@@ -168,7 +176,8 @@ static void pageHome() {
          "<textarea id=t name=text rows=4 maxlength=160 required></textarea><button>Send</button></form>"
          "<details><summary>Settings</summary>";
     settingsForm(p);
-    p += F("</details>");
+    p += F("<form method=post action=/setup><button class=q>Change Wi-Fi or update</button></form></details>"
+           "<p class=c>Tip: use your browser's <b>Add to Home Screen</b> to keep this as an app.</p>");
   }
   web.send(200, "text/html", p);
 }
@@ -190,7 +199,9 @@ static void postSave() {
   if (setupMode) {
     String s = web.arg("other");
     if (!s.length()) s = web.arg("ssid");
-    if (s.length()) { cfg.ssid = s; cfg.pass = web.arg("pass"); }
+    String w = web.arg("pass");
+    // A blank password for the network it already knows means "keep the one you have".
+    if (s.length() && (s != cfg.ssid || w.length())) { cfg.ssid = s; cfg.pass = w; }
   }
   String o = plain(web.arg("owner"), 14);
   if (o.length()) cfg.owner = o;
@@ -211,6 +222,48 @@ static void postSave() {
   ESP.restart();
 }
 
+// Moves to the buddy's own Wi-Fi, whose password is only on its screen.
+static void postSetup() {
+  if (!sameSite()) return;
+  String p = FPSTR(HEAD);
+  p += F("<h1>Look at the buddy</h1><p>Scan the code on its screen to carry on. "
+         "To go back without changing anything, tap Skip for now.</p>");
+  web.send(200, "text/html", p);
+  delay(500);
+  askSetup = true;
+}
+
+// Software update from the phone. Only while on the buddy's own Wi-Fi, so only
+// someone who can see its screen can do it. A failed update leaves the old software in place.
+static bool updating = false, updated = false;
+static void receiveUpdate() {
+  HTTPUpload& f = web.upload();
+  if (f.status == UPLOAD_FILE_START) {
+    bool own = !web.hasHeader("Origin") || web.header("Origin") == "http://" + web.hostHeader();
+    updated = false;
+    updating = setupMode && own && Update.begin(UPDATE_SIZE_UNKNOWN);
+  } else if (f.status == UPLOAD_FILE_WRITE) {
+    if (updating && Update.write(f.buf, f.currentSize) != f.currentSize) { Update.abort(); updating = false; }
+  } else if (f.status == UPLOAD_FILE_END) {
+    updated = updating && Update.end(true);
+    updating = false;
+  } else if (updating) {
+    Update.abort();
+    updating = false;
+  }
+}
+static void postUpdate() {
+  if (!sameSite()) return;
+  String p = FPSTR(HEAD);
+  p += updated ? F("<h1>Updated!</h1><p>The buddy is starting again.</p>")
+               : F("<h1>That didn't work</h1><p>Nothing was changed. Check that you chose desk-buddy-update.bin, "
+                   "then <a href=/>try again</a>.</p>");
+  web.send(200, "text/html", p);
+  if (!updated) return;
+  delay(1500);
+  ESP.restart();
+}
+
 static void startWeb() {
   static bool ready = false;
   if (ready) return;
@@ -220,6 +273,14 @@ static void startWeb() {
   web.on("/", HTTP_GET, pageHome);
   web.on("/note", HTTP_POST, postNote);
   web.on("/save", HTTP_POST, postSave);
+  web.on("/setup", HTTP_POST, postSetup);
+  web.on("/update", HTTP_POST, postUpdate, receiveUpdate);
+  web.on("/icon.png", HTTP_GET, [] { web.send_P(200, "image/png", (const char*)ICON, sizeof ICON); });
+  web.on("/app.json", HTTP_GET, [] {
+    web.send(200, "application/manifest+json",
+             F("{\"name\":\"Desk buddy\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#fff3dc\","
+               "\"theme_color\":\"#fff3dc\",\"icons\":[{\"src\":\"/icon.png\",\"sizes\":\"180x180\",\"type\":\"image/png\"}]}"));
+  });
   web.onNotFound([] {          // makes phones open the setup page by themselves
     if (setupMode) {
       web.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
@@ -238,7 +299,7 @@ static void startSetup() {
   for (int i = 0; i < n && i < 20; i++) {
     String s = WiFi.SSID(i);
     if (!s.length()) continue;
-    String opt = "<option>" + esc(s) + "</option>";
+    String opt = String(s == cfg.ssid ? "<option selected>" : "<option>") + esc(s) + "</option>";
     if (networks.indexOf(opt) < 0) networks += opt;
   }
   WiFi.scanDelete();
