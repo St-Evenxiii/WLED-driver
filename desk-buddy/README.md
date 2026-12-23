@@ -20,6 +20,9 @@ That's all. Then:
 To send a note, open the address shown on the clock page from a phone on the same Wi-Fi.
 Name, city, bedtime and sound are under **Settings** there. New Wi-Fi? Swipe to the clock and tap it.
 
+**Notes from anywhere:** on that page open **Send notes from anywhere** and save the private link on your phone.
+The link works away from home, with no account or app. A note arrives within a minute or so. If it arrives at night, it waits until morning.
+
 **Keep it as an app:** on that page, use the browser's *Add to Home Screen*. Opening it as
 `http://buddy.local` first is best, because the number address can change. It works at home, on the same Wi-Fi.
 
@@ -51,7 +54,9 @@ The buddy finds the sensor by itself at power-up, and works without either part.
 
 ## Good to know
 
-- Anyone on the same Wi-Fi can send notes and change the settings. It can't be reached from outside the home.
+- Anyone on the same Wi-Fi can send notes and change the settings. Settings can't be reached from outside the home.
+- Anyone with the private link can send notes and read recent ones. They pass through the free service ntfy.sh, which could
+  read them, so treat them like postcards. **Make a new link** stops the old one, and Settings can turn this off.
 - The Wi-Fi password is stored on the board. Before passing the board on, erase it with the web flasher.
 - Weather comes from open-meteo.com, which receives the city name and location. No account is needed.
 - Notes show plain letters only: emoji and accents are left out.

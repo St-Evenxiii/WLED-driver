@@ -8,8 +8,10 @@
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <time.h>
 #include "buddy.h"
+#include "certs.h"
 #include "config.h"
 #include "icon.h"
 
@@ -24,6 +26,8 @@ struct Settings {
   int from = SLEEP_FROM, to = SLEEP_TO;
   long offset = 0;             // seconds from UTC
   bool hasOffset = false;
+  bool anywhere = true;        // collect notes sent from outside the home
+  String topic, lastId;        // the private link's secret part, and the last note collected
 };
 
 static Settings cfg;
@@ -32,7 +36,10 @@ static WebServer web(80);
 static DNSServer dns;
 static SemaphoreHandle_t lock_;
 static World shared;           // guarded by lock_
-static char newNote[161];      // guarded by lock_
+static const int QUEUE = 5;
+static char notes[QUEUE][161]; // notes waiting to be shown; guarded by lock_
+static int waiting = 0;        // guarded by lock_
+static volatile bool noteOnScreen = false;
 static volatile bool askSetup = false, askSkip = false, soundOn = true;
 static bool setupMode = false;
 static String networks;        // <option> list for the setup page
@@ -54,6 +61,9 @@ static void load() {
   cfg.offset = prefs.getLong("off", 0);
   cfg.hasOffset = prefs.getBool("hasoff", false);
   soundOn = cfg.sound;
+  cfg.anywhere = prefs.getBool("any", true);
+  cfg.topic = prefs.getString("topic", "");
+  cfg.lastId = prefs.getString("last", "");
 }
 
 static void save() {
@@ -67,11 +77,31 @@ static void save() {
   prefs.putBool("f", cfg.fahrenheit);
   prefs.putBool("h12", cfg.use12h);
   prefs.putBool("sound", cfg.sound);
+  prefs.putBool("any", cfg.anywhere);
   prefs.putInt("from", cfg.from);
   prefs.putInt("to", cfg.to);
   prefs.putLong("off", cfg.offset);
   prefs.putBool("hasoff", cfg.hasOffset);
   soundOn = cfg.sound;
+}
+
+// Makes a fresh private link. The old one stops working.
+static void newTopic() {
+  static const char LETTERS[] = "abcdefghjkmnpqrstuvwxyz23456789-_";   // the first 32 are used
+  String t = "buddy-";
+  for (int i = 0; i < 24; i++) t += LETTERS[esp_random() & 31];
+  cfg.topic = t;
+  cfg.lastId = "";
+  prefs.putString("topic", cfg.topic);
+  prefs.putString("last", "");
+}
+
+static bool addNote(const String& t) {
+  xSemaphoreTake(lock_, portMAX_DELAY);
+  bool ok = waiting < QUEUE;
+  if (ok) strlcpy(notes[waiting++], t.c_str(), sizeof notes[0]);
+  xSemaphoreGive(lock_);
+  return ok;
 }
 
 static String esc(const String& s) {
@@ -154,6 +184,7 @@ static void settingsForm(String& p) {
   auto box = [&](const char* n, bool on, const char* t) {
     p += String("<label class=c><input type=checkbox name=") + n + (on ? " checked>" : ">") + t + "</label>";
   };
+  box("any", cfg.anywhere, "Get notes from anywhere");
   box("sound", cfg.sound, "Make sounds");
   box("f", cfg.fahrenheit, "Fahrenheit");
   box("h12", cfg.use12h, "12-hour clock");
@@ -171,10 +202,23 @@ static void pageHome() {
            "<button>Update</button></form></details>");
   } else {
     if (web.hasArg("sent")) p += F("<p><b>Sent!</b></p>");
+    if (web.hasArg("full")) p += F("<p><b>There are already a few notes waiting. Try again later.</b></p>");
     p += "<h1>Send " + esc(cfg.owner) + " a note</h1><form method=post action=/note>"
          "<label for=t>It pops up on the desk buddy</label>"
          "<textarea id=t name=text rows=4 maxlength=160 required></textarea><button>Send</button></form>"
-         "<details><summary>Settings</summary>";
+         "<details><summary>Send notes from anywhere</summary>";
+    if (cfg.anywhere) {
+      String link = "https://ntfy.sh/" + cfg.topic;
+      p += "<label for=l>Private link</label><input id=l readonly onclick=this.select() value=\"" + link + "\">"
+           "<p>Save this link on your phone, or share it with someone you trust. Open it anywhere, type a note and "
+           "send it. It arrives within a minute or so.</p><p><a href=\"" + link + "\">Open the link</a></p>"
+           "<p>Anyone with the link can send and read recent notes, and they pass through the free service ntfy.sh, "
+           "so keep secrets out of them.</p>"
+           "<form method=post action=/newlink><button class=q>Make a new link and stop the old one</button></form>";
+    } else {
+      p += F("<p>This is off. You can turn it on in Settings.</p>");
+    }
+    p += F("</details><details><summary>Settings</summary>");
     settingsForm(p);
     p += F("<form method=post action=/setup><button class=q>Change Wi-Fi or update</button></form></details>"
            "<p class=c>Tip: use your browser's <b>Add to Home Screen</b> to keep this as an app.</p>");
@@ -185,12 +229,15 @@ static void pageHome() {
 static void postNote() {
   if (!sameSite()) return;
   String t = plain(web.arg("text"), 160);
-  if (!setupMode && t.length()) {
-    xSemaphoreTake(lock_, portMAX_DELAY);
-    strlcpy(newNote, t.c_str(), sizeof newNote);
-    xSemaphoreGive(lock_);
-  }
-  web.sendHeader("Location", t.length() ? "/?sent=1" : "/");
+  bool sent = !setupMode && t.length() && addNote(t);
+  web.sendHeader("Location", sent ? "/?sent=1" : t.length() ? "/?full=1" : "/");
+  web.send(303);
+}
+
+static void postNewLink() {
+  if (!sameSite()) return;
+  newTopic();
+  web.sendHeader("Location", "/");
   web.send(303);
 }
 
@@ -210,6 +257,7 @@ static void postSave() {
   if (city != cfg.city) { cfg.city = city; cfg.hasPlace = false; }
   cfg.from = minutesOf(web.arg("from"), cfg.from);
   cfg.to = minutesOf(web.arg("to"), cfg.to);
+  cfg.anywhere = web.hasArg("any");
   cfg.sound = web.hasArg("sound");
   cfg.fahrenheit = web.hasArg("f");
   cfg.use12h = web.hasArg("h12");
@@ -273,6 +321,7 @@ static void startWeb() {
   web.on("/", HTTP_GET, pageHome);
   web.on("/note", HTTP_POST, postNote);
   web.on("/save", HTTP_POST, postSave);
+  web.on("/newlink", HTTP_POST, postNewLink);
   web.on("/setup", HTTP_POST, postSetup);
   web.on("/update", HTTP_POST, postUpdate, receiveUpdate);
   web.on("/icon.png", HTTP_GET, [] { web.send_P(200, "image/png", (const char*)ICON, sizeof ICON); });
@@ -375,6 +424,38 @@ static bool fetchWeather() {
   return true;
 }
 
+// --- notes from anywhere, through ntfy.sh (free, no account) ---
+// Collects at most one note, the oldest not yet seen. Returns seconds until the next look.
+static int fetchNote() {
+  WiFiClientSecure tls;
+  tls.setCACert(NTFY_ROOTS);
+  tls.setHandshakeTimeout(8);
+  HTTPClient http;
+  http.setConnectTimeout(6000);
+  http.setTimeout(6000);
+  http.useHTTP10(true);
+  String since = cfg.lastId.length() ? cfg.lastId : String("all");
+  if (!http.begin(tls, "https://ntfy.sh/" + cfg.topic + "/json?poll=1&since=" + since)) return 60;
+  int code = http.GET();
+  int next = code == 429 ? 900 : code == 200 ? 60 : 120;   // back off when asked to
+  if (code == 200) {
+    JsonDocument doc;          // one message per line; this reads just the first
+    if (!deserializeJson(doc, http.getStream())) {
+      String id = doc["id"] | "", event = doc["event"] | "";
+      if (id.length() && event == "message") {
+        String t = plain(String(doc["message"] | ""), 160);
+        if (!t.length() || addNote(t)) {
+          cfg.lastId = id;
+          prefs.putString("last", id);
+          next = 3;            // there may be more
+        }
+      }
+    }
+  }
+  http.end();
+  return next;
+}
+
 static void updateClock(World::Net state) {
   time_t t = time(nullptr);
   bool ok = t > 1700000000 && cfg.hasOffset;
@@ -393,8 +474,9 @@ static void task(void*) {
   WiFi.setHostname("buddy");
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  if (!cfg.topic.length()) newTopic();   // after Wi-Fi starts: the chip needs its radio on for good random numbers
   configTime(0, 0, "pool.ntp.org", "time.google.com");
-  uint32_t startedAt = millis(), nextWeather = 0;
+  uint32_t startedAt = millis(), nextWeather = 0, nextNote = 0;
   bool wasOnline = false;
   if (cfg.ssid.length()) WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   else if (!prefs.getBool("skipped", false)) startSetup();
@@ -414,7 +496,7 @@ static void task(void*) {
         wasOnline = true;
         MDNS.begin("buddy");
         startWeb();
-        nextWeather = millis();
+        nextWeather = nextNote = millis();
         xSemaphoreTake(lock_, portMAX_DELAY);
         strlcpy(shared.address, WiFi.localIP().toString().c_str(), sizeof shared.address);
         xSemaphoreGive(lock_);
@@ -422,6 +504,8 @@ static void task(void*) {
       if (!on && wasOnline) { wasOnline = false; MDNS.end(); startedAt = millis(); }
       if (on && (int32_t)(millis() - nextWeather) >= 0)
         nextWeather = millis() + (fetchWeather() ? 20 : 1) * 60000UL;
+      if (on && cfg.anywhere && !waiting && !noteOnScreen && (int32_t)(millis() - nextNote) >= 0)
+        nextNote = millis() + fetchNote() * 1000UL;
       bool trying = cfg.ssid.length() && millis() - startedAt < 30000;
       updateClock(on ? World::ONLINE : trying ? World::CONNECTING : World::OFFLINE);
     }
@@ -441,13 +525,17 @@ static void begin() {
 
 // Copies the latest news to the buddy. Called from the drawing loop.
 static void sync(buddy::Buddy& b, uint32_t now) {
-  char n[161];
+  char n[161] = "";
   xSemaphoreTake(lock_, portMAX_DELAY);
   b.world = shared;
-  memcpy(n, newNote, sizeof n);
-  newNote[0] = 0;
+  if (waiting && !b.showingNote()) {        // one at a time
+    memcpy(n, notes[0], sizeof n);
+    waiting--;
+    memmove(notes[0], notes[1], sizeof notes[0] * (QUEUE - 1));
+  }
   xSemaphoreGive(lock_);
   if (n[0]) b.showNote(n, now);
+  noteOnScreen = b.showingNote();
   if (b.wantSetup) { b.wantSetup = false; askSetup = true; }
   if (b.wantSkipSetup) { b.wantSkipSetup = false; askSkip = true; }
 }
